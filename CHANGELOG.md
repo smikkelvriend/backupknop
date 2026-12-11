@@ -1,5 +1,9 @@
 # Wijzigingen
 
+## 1.3
+- Backupschijf mag nu ook NTFS zijn, zodat je hem op Windows kunt lezen (snapshots blijven werken)
+- schijf-voorbereiden.sh laat je kiezen tussen NTFS en ext4
+
 ## 1.2
 - Percentage en details bij elke stap (ook bij berekenen en de database-dump)
 - Schijf blijft na een backup gewoon zichtbaar; nieuwe knop "Schijf uitzetten"

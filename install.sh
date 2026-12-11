@@ -24,8 +24,8 @@ for f in backupknop.py schijf-voorbereiden.sh; do
 done
 python3 -m py_compile "$TMP/backupknop.py"
 
-echo "==> Pakketten (rsync, screen, udisks2)"
-apt-get install -y rsync screen udisks2 >/dev/null
+echo "==> Pakketten (rsync, screen, udisks2, ntfs-3g)"
+apt-get install -y rsync screen udisks2 ntfs-3g >/dev/null
 
 echo "==> Programma naar /opt/backupknop"
 install -d /opt/backupknop

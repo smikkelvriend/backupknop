@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/smikkelvriend/backupknop/main/insta
 ```
 Daarna werk je hem bij via de pagina: **tandwiel → Programma-update**. Staat er een nieuwe versie klaar, dan zie je bovenaan een rode balk met een knop **Updaten**.
 
-**Nieuwe schijf?** Maak hem eenmalig klaar. Dit **wist de schijf**:
+**Nieuwe schijf?** Maak hem eenmalig klaar. Je kiest daarbij NTFS (ook leesbaar op Windows) of ext4. Dit **wist de schijf**:
 ```bash
 sudo /opt/backupknop/schijf-voorbereiden.sh
 ```
@@ -40,11 +40,13 @@ Alleen wat nieuw of gewijzigd is wordt gekopieerd. Toch is elke backup op de sch
 | ntfy-topic | Voor pushmeldingen in de ntfy-app, met een testknop |
 
 ## De schijf op Windows bekijken
-De schijf is ext4 (Linux). Windows kan dat niet lezen en laat hem in Schijfbeheer als "leeg" zien. **Hij is niet leeg: formatteer of initialiseer hem niet!**
+Maak de schijf met `schijf-voorbereiden.sh` en kies **NTFS**. Dan kun je hem gewoon in je laptop steken en de backups in Verkenner openen. De nieuwste backup staat in `LAATSTE.txt`.
 
-Wil je toch bij de bestanden op Windows:
-- **WSL** (Windows 11): open PowerShell als beheerder, zoek met `wmic diskdrive list brief` het schijfnummer op en draai `wsl --mount \\.\PHYSICALDRIVE1 --partition 1`. De bestanden staan dan in Verkenner onder *Linux*.
-- Of een gratis lees-programma zoals **DiskInternals Linux Reader** (alleen lezen, dus veilig).
+- Windows toont elke backup-map op volle grootte. Op de schijf zelf nemen ongewijzigde bestanden maar één keer ruimte in, dus de schijf raakt minder snel vol dan Verkenner doet lijken.
+- Haal de schijf op Windows altijd weg via **Veilig verwijderen**. Anders weigert Linux hem daarna te koppelen.
+- Pas op Windows niets aan in de backup-mappen.
+
+Is de schijf nog **ext4**? Dan ziet Windows hem als leeg, maar dat is hij niet: formatteer of initialiseer hem niet! Lezen kan dan met **DiskInternals Linux Reader** (gratis, alleen lezen). Of maak hem opnieuw aan als NTFS. Dat wist de schijf, dus daarna maakt hij weer een volledige eerste backup.
 
 ## Terugzetten
 **Minecraft:**
@@ -52,6 +54,7 @@ Wil je toch bij de bestanden op Windows:
 sudo systemctl stop minecraft
 sudo mount LABEL=BACKUP /mnt/backupschijf
 sudo rsync -aH --delete /mnt/backupschijf/serverbackup/laatste/minecraft/ /opt/minecraft/
+sudo chown -R minecraft:minecraft /opt/minecraft    # nodig bij een NTFS-schijf
 sudo umount /mnt/backupschijf
 sudo systemctl start minecraft
 ```

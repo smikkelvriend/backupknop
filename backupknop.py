@@ -23,7 +23,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSIE = "1.2"
+VERSIE = "1.3"
 CONF_PATH = os.environ.get("BACKUPKNOP_CONF", "/etc/backupknop.conf")
 TEST = os.environ.get("BACKUPKNOP_TEST") == "1"  # testmodus: niet mounten, schijf = map
 PROGRAMMA = os.path.abspath(__file__)
@@ -278,21 +278,45 @@ def schijf_grootte(dev):
         return 0
 
 
+LINUX_FS = ("ext4", "ext3", "btrfs", "xfs")
+WINDOWS_FS = ("ntfs", "ntfs3", "fuseblk")
+SCHIJF_FS = {"type": ""}  # wordt bij koppelen ingevuld; bepaalt de rsync-opties
+
+
+def is_ntfs():
+    return SCHIJF_FS["type"] in WINDOWS_FS
+
+
 def koppel(dev):
     mp = C["KOPPELPUNT"]
     if TEST:
+        SCHIJF_FS["type"] = os.environ.get("BACKUPKNOP_TEST_FS", "ext4")
         return mp
     os.makedirs(mp, exist_ok=True)
+    fs = subprocess.run(["lsblk", "-no", "FSTYPE", dev], capture_output=True, text=True).stdout.strip()
+    if fs not in LINUX_FS + WINDOWS_FS:
+        raise RuntimeError(f"De schijf is geformatteerd als '{fs or 'onbekend'}'. Backupknop werkt met NTFS "
+                           "(ook leesbaar op Windows) of ext4. Gebruik schijf-voorbereiden.sh.")
     if not os.path.ismount(mp):
-        r = subprocess.run(["mount", "-o", "noatime", dev, mp], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"Schijf koppelen mislukt: {r.stderr.strip()}")
+        if fs in WINDOWS_FS:
+            # Eerst de snelle kernel-driver (ntfs3), anders ntfs-3g.
+            pogingen = [["mount", "-t", "ntfs3", "-o", "noatime,uid=0,gid=0,umask=022", dev, mp],
+                        ["mount", "-t", "ntfs-3g", "-o", "noatime,uid=0,gid=0,umask=022,big_writes", dev, mp]]
+        else:
+            pogingen = [["mount", "-o", "noatime", dev, mp]]
+        fout = ""
+        for cmd in pogingen:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            fout = r.stderr.strip()
+        else:
+            if "unclean" in fout.lower() or "hibernat" in fout.lower():
+                fout += (" — Windows heeft de schijf niet netjes losgelaten. Steek hem in je laptop, "
+                         "kies 'Veilig verwijderen' en probeer opnieuw.")
+            raise RuntimeError(f"Schijf koppelen mislukt: {fout}")
     zet(schijf_gekoppeld=True)
-    fs = subprocess.run(["findmnt", "-no", "FSTYPE", mp], capture_output=True, text=True).stdout.strip()
-    if fs not in ("ext4", "ext3", "btrfs", "xfs"):
-        ontkoppel()
-        raise RuntimeError(f"De schijf is geformatteerd als '{fs}'. Backupknop heeft ext4 nodig "
-                           "(voor rechten en snapshots). Gebruik schijf-voorbereiden.sh.")
+    SCHIJF_FS["type"] = "ntfs" if fs in WINDOWS_FS else fs
     return mp
 
 
@@ -458,7 +482,11 @@ def tempo_prefix():
 
 
 def rsync_basis(link):
-    cmd = ["rsync", "-aH", "--numeric-ids"]
+    if is_ntfs():
+        # NTFS kent geen Linux-eigenaars/rechten; wel hardlinks, dus snapshots werken gewoon.
+        cmd = ["rsync", "-rltH", "--modify-window=2"]
+    else:
+        cmd = ["rsync", "-aH", "--numeric-ids"]
     if link and os.path.isdir(link):
         cmd.append(f"--link-dest={link}")
     return cmd
@@ -624,7 +652,7 @@ LEESMIJ = """BACKUPKNOP - backups van de server
 
 Elke map met een datum (bijv. 2026-12-10_2200) is een complete backup op dat moment.
 Ongewijzigde bestanden zijn 'hardlinks': ze nemen maar één keer ruimte in.
-De map 'laatste' wijst naar de nieuwste backup.
+De map 'laatste' (en LAATSTE.txt) wijst naar de nieuwste backup.\nWindows telt elke map als volledig; de schijf zelf gebruikt minder.
 
 In elke backup:
   immich/                  je foto's en video's (UPLOAD_LOCATION van Immich)
@@ -760,9 +788,14 @@ def backup():
             json.dump(info, f, indent=2)
         os.rename(werk, os.path.join(root, naam))
         laatste_link = os.path.join(root, "laatste")
-        if os.path.islink(laatste_link):
-            os.remove(laatste_link)
-        os.symlink(naam, laatste_link)
+        try:
+            if os.path.islink(laatste_link):
+                os.remove(laatste_link)
+            os.symlink(naam, laatste_link)
+        except OSError:
+            pass
+        with open(os.path.join(root, "LAATSTE.txt"), "w") as f:  # voor Windows, dat Linux-links niet volgt
+            f.write(f"De nieuwste backup is de map: {naam}\r\n")
         stap(5, "bezig", 20, "Oude backups opruimen…")
         snaps = snapshots(root)
         weg = snaps[:max(0, len(snaps) - max(1, int(C["BEWAAR_AANTAL"])))]
@@ -772,7 +805,8 @@ def backup():
             log(f"Oude backup {oud_snap} verwijderd")
         stap(5, "bezig", 85, "Schijf bijwerken…")
         schijf = shutil.disk_usage(mp)
-        info.update(snapshots=snapshots(root), schijf_vrij=schijf.free, schijf_totaal=schijf.total)
+        info.update(snapshots=snapshots(root), schijf_vrij=schijf.free, schijf_totaal=schijf.total,
+                    bestandssysteem=SCHIJF_FS["type"])
         ontkoppel()
         voeg_toe_aan_geschiedenis(info)
         if C["UITZETTEN_NA_AFLOOP"] == "1":
@@ -1346,7 +1380,7 @@ function render(s){
     // schijf
     toon('kaartSchijf',!!l.schijf_totaal&&!bezig);
     if(l.schijf_totaal){const gebruikt=l.schijf_totaal-l.schijf_vrij;
-      $('schijfInfo').textContent=gb(gebruikt)+' gebruikt van '+gb(l.schijf_totaal)+' · '+gb(l.schijf_vrij)+' vrij (na laatste backup)';
+      $('schijfInfo').textContent=gb(gebruikt)+' gebruikt van '+gb(l.schijf_totaal)+' · '+gb(l.schijf_vrij)+' vrij'+(l.bestandssysteem?' · '+(l.bestandssysteem==='ntfs'?'NTFS (leesbaar op Windows)':l.bestandssysteem):'');
       $('schijfBalk').style.width=(100*gebruikt/l.schijf_totaal)+'%';
       $('sAantal').textContent=((l.snapshots||[]).length||l.aantal_backups||'?')+' van '+(inst.BEWAAR_AANTAL||'?');
       const ok=hist.filter(h=>h.status==='klaar'&&h.nieuw_bytes>0).slice(0,10);
