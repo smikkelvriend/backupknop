@@ -1,5 +1,11 @@
 # Wijzigingen
 
+## 1.4
+- Schijfkaart leest nu wat er echt op de schijf staat (ook na opnieuw formatteren)
+- Instellingen opnieuw ingedeeld: Bronnen, Uitsluiten, Planning, Rotatie, Doel, Minecraft, Prestaties, Meldingen
+- Nieuw: Immich of Minecraft per bron aan/uit, meldingen per gebeurtenis, eigen ntfy-server
+- Past beter op een telefoonscherm; "Past er nog bij" verwijderd
+
 ## 1.3
 - Backupschijf mag nu ook NTFS zijn, zodat je hem op Windows kunt lezen (snapshots blijven werken)
 - schijf-voorbereiden.sh laat je kiezen tussen NTFS en ext4

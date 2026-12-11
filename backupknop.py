@@ -23,7 +23,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSIE = "1.3"
+VERSIE = "1.4"
 CONF_PATH = os.environ.get("BACKUPKNOP_CONF", "/etc/backupknop.conf")
 TEST = os.environ.get("BACKUPKNOP_TEST") == "1"  # testmodus: niet mounten, schijf = map
 PROGRAMMA = os.path.abspath(__file__)
@@ -47,6 +47,10 @@ DEFAULTS = {
     "UITZETTEN_NA_AFLOOP": "0",
     "AUTO_START": "0",
     "MELDING_INPLUGGEN": "1",
+    "MELDING_KLAAR": "1",
+    "MELDING_FOUT": "1",
+    "BRON_IMMICH": "1",
+    "BRON_MC": "1",
     "HERINNERING_DAGEN": "14",
     "TEMPO": "normaal",
     "GITHUB_REPO": "smikkelvriend/backupknop",
@@ -65,6 +69,11 @@ INSTELBAAR = {
     "UITZETTEN_NA_AFLOOP": ("bool", None),
     "TEMPO": ("keuze", ("rustig", "normaal", "snel")),
     "NTFY_TOPIC": ("tekst", r"^[A-Za-z0-9_-]{0,64}$"),
+    "NTFY_SERVER": ("tekst", r"^https?://[^\s/]+(/[^\s]*)?$"),
+    "MELDING_KLAAR": ("bool", None),
+    "MELDING_FOUT": ("bool", None),
+    "BRON_IMMICH": ("bool", None),
+    "BRON_MC": ("bool", None),
 }
 
 
@@ -133,6 +142,7 @@ S = {
     "schijf": False,
     "schijf_grootte": 0,
     "schijf_gekoppeld": False,
+    "schijf_info": None,      # wat er nu echt op de aangesloten schijf staat
     "stappen": lege_stappen(),
     "stap": "",
     "bytes_klaar": 0,
@@ -287,7 +297,7 @@ def is_ntfs():
     return SCHIJF_FS["type"] in WINDOWS_FS
 
 
-def koppel(dev):
+def koppel(dev, alleen_lezen=False):
     mp = C["KOPPELPUNT"]
     if TEST:
         SCHIJF_FS["type"] = os.environ.get("BACKUPKNOP_TEST_FS", "ext4")
@@ -300,10 +310,11 @@ def koppel(dev):
     if not os.path.ismount(mp):
         if fs in WINDOWS_FS:
             # Eerst de snelle kernel-driver (ntfs3), anders ntfs-3g.
-            pogingen = [["mount", "-t", "ntfs3", "-o", "noatime,uid=0,gid=0,umask=022", dev, mp],
-                        ["mount", "-t", "ntfs-3g", "-o", "noatime,uid=0,gid=0,umask=022,big_writes", dev, mp]]
+            o = ("ro," if alleen_lezen else "") + "noatime,uid=0,gid=0,umask=022"
+            pogingen = [["mount", "-t", "ntfs3", "-o", o, dev, mp],
+                        ["mount", "-t", "ntfs-3g", "-o", o + ("" if alleen_lezen else ",big_writes"), dev, mp]]
         else:
-            pogingen = [["mount", "-o", "noatime", dev, mp]]
+            pogingen = [["mount", "-o", ("ro," if alleen_lezen else "") + "noatime", dev, mp]]
         fout = ""
         for cmd in pogingen:
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -341,7 +352,9 @@ def zet_schijf_uit():
     dev = schijf_apparaat()
     if not dev:
         return False, "Er is geen schijf aangesloten."
-    if not ontkoppel():
+    with schijf_lock:
+        gelukt = ontkoppel()
+    if not gelukt:
         return False, "De schijf is nog in gebruik en kon niet ontkoppeld worden."
     if TEST:
         return True, "Uitgezet (test)."
@@ -359,6 +372,43 @@ def zet_schijf_uit():
         return True, "De schijf is losgekoppeld. Je kunt hem eruit halen."
     except OSError as e:
         return False, f"Uitzetten lukte niet ({e}). Hij is wel ontkoppeld, dus eruit halen kan veilig."
+
+
+schijf_lock = threading.Lock()  # scan en backup koppelen de schijf nooit tegelijk
+
+
+def schijf_uuid(dev):
+    if TEST or not dev:
+        return dev or ""
+    return subprocess.run(["lsblk", "-no", "UUID", dev], capture_output=True, text=True).stdout.strip()
+
+
+def lees_schijf(mp, dev):
+    root = os.path.join(mp, "serverbackup")
+    du = shutil.disk_usage(mp)
+    return {"uuid": schijf_uuid(dev), "fs": SCHIJF_FS["type"], "totaal": du.total, "vrij": du.free,
+            "gebruikt": du.used, "snapshots": snapshots(root), "tijd": dt.datetime.now().isoformat(timespec="seconds")}
+
+
+def scan_schijf(dev):
+    """Kijkt (alleen-lezen) wat er echt op de schijf staat, zodat de pagina klopt."""
+    if not schijf_lock.acquire(blocking=False):
+        return
+    try:
+        if S["fase"] == "bezig":
+            return
+        mp = koppel(dev, alleen_lezen=True)
+        try:
+            info = lees_schijf(mp, dev)
+        finally:
+            ontkoppel()
+        zet(schijf_info=info)
+        log(f"Schijf gelezen: {len(info['snapshots'])} backups, {fmt_bytes(info['vrij'])} vrij ({info['fs']})")
+    except Exception as e:
+        log(f"Schijf lezen mislukt: {e}")
+        zet(schijf_info={"fout": str(e)})
+    finally:
+        schijf_lock.release()
 
 
 # ---------------------------------------------------------------- immich
@@ -681,6 +731,7 @@ def backup():
     mc_gepauzeerd = False
     naam = None
     log("Backup gestart")
+    schijf_lock.acquire()  # wacht eventueel tot een lopende scan klaar is
     try:
         if not dev:
             raise RuntimeError("Geen backupschijf gevonden.")
@@ -719,13 +770,17 @@ def backup():
         def regels(n, extra=0):
             totaal = extra + n
             pct = min(99, 100 * totaal / verwacht) if verwacht else None
-            stap_detail(1, f"{totaal:,} bestanden bekeken".replace(",", "."), pct)
+            stap_detail(1, f"{fmt_aantal(totaal)} bestanden bekeken", pct)
 
+        wil_mc, wil_im = C["BRON_MC"] == "1", C["BRON_IMMICH"] == "1"
+        if not (wil_mc or wil_im):
+            raise RuntimeError("Er zijn geen bronnen geselecteerd. Zet Immich en/of Minecraft aan bij Instellingen.")
+        leeg = {"items": 0, "bestanden": 0, "nieuw_bestanden": 0, "bytes": 0, "nieuw_bytes": 0, "uit": True}
         mc = schat(C["MC_MAP"], os.path.join(werk, "minecraft"), link and os.path.join(link, "minecraft"),
-                   ["/cache/"], lambda n: regels(n))
+                   ["/cache/"], lambda n: regels(n)) if wil_mc else dict(leeg)
         teller["mc"] = mc["items"]
         im = schat(upl, os.path.join(werk, "immich"), link and os.path.join(link, "immich"),
-                   immich_excludes(), lambda n: regels(n, teller["mc"]))
+                   immich_excludes(), lambda n: regels(n, teller["mc"])) if wil_im else dict(leeg)
         with lock:
             S["delen"] = {"minecraft": mc, "immich": im}
             S["bytes_totaal"] = mc["nieuw_bytes"] + im["nieuw_bytes"]
@@ -733,13 +788,26 @@ def backup():
         zorg_voor_ruimte(mp, root, nieuw + 2e9)
         threading.Thread(target=schijfmeter, args=(mp, shutil.disk_usage(mp).used, meter_klaar),
                          daemon=True).start()
-        stap(1, "klaar", detail=f"{fmt_bytes(nieuw)} nieuw · {im['nieuw_bestanden']:,} nieuwe foto-bestanden"
-             .replace(",", "."))
+        stap(1, "klaar", detail=f"{fmt_bytes(nieuw)} nieuw · {fmt_aantal(im['nieuw_bestanden'])} nieuwe foto-bestanden")
+
+        def neem_over(deel):
+            """Uitgeschakelde bron: vorige versie meenemen (hardlinks), zodat elke backup compleet blijft."""
+            if link and os.path.exists(os.path.join(link, deel)) and not os.path.exists(os.path.join(werk, deel)):
+                subprocess.run(["cp", "-al", os.path.join(link, deel), os.path.join(werk, deel)], capture_output=True)
+                return True
+            return False
 
         # 3. database
         stap(2, "bezig", 0)
-        kopieer_immich_config(os.path.join(werk, "immich-config"))
-        if C["IMMICH_DB_CONTAINER"] and shutil.which("docker"):
+        if not wil_im:
+            for deel in ("immich-config", "immich-database.sql.gz"):
+                neem_over(deel)
+            stap(2, "overgeslagen", detail="uitgeschakeld")
+        else:
+            kopieer_immich_config(os.path.join(werk, "immich-config"))
+        if not wil_im:
+            pass
+        elif C["IMMICH_DB_CONTAINER"] and shutil.which("docker"):
             ruw, gz = dump_database(os.path.join(werk, "immich-database.sql.gz"), 2,
                                     oud.get("database", {}).get("ruw", 0))
             with lock:
@@ -754,24 +822,32 @@ def backup():
 
         # 4. minecraft
         stap(3, "bezig", 0)
-        if C["MC_PAUZEREN"] == "1" and mc_draait():
+        if not wil_mc:
+            stap(3, "overgeslagen", detail="uitgeschakeld · vorige versie overgenomen" if neem_over("minecraft")
+                 else "uitgeschakeld")
+        elif C["MC_PAUZEREN"] == "1" and mc_draait():
             mc_gepauzeerd = mc_opslaan_en_pauzeren(3)
             if not mc_gepauzeerd:
                 waarschuw("Kon de Minecraft-console niet bereiken; wereld is live gekopieerd.")
         if stop_vlag.is_set():
             raise InterruptedError()
-        kopieer(C["MC_MAP"], os.path.join(werk, "minecraft"), link and os.path.join(link, "minecraft"),
-                ["/cache/"], 3, mc["nieuw_bytes"])
-        if mc_gepauzeerd:
-            mc_save_on()
-            mc_gepauzeerd = False
-        stap(3, "klaar", detail=f"{fmt_bytes(mc['nieuw_bytes'])} nieuw van {fmt_bytes(mc['bytes'])}")
+        if wil_mc:
+            kopieer(C["MC_MAP"], os.path.join(werk, "minecraft"), link and os.path.join(link, "minecraft"),
+                    ["/cache/"], 3, mc["nieuw_bytes"])
+            if mc_gepauzeerd:
+                mc_save_on()
+                mc_gepauzeerd = False
+            stap(3, "klaar", detail=f"{fmt_bytes(mc['nieuw_bytes'])} nieuw van {fmt_bytes(mc['bytes'])}")
 
         # 5. foto's
-        stap(4, "bezig", 0)
-        kopieer(upl, os.path.join(werk, "immich"), link and os.path.join(link, "immich"),
-                immich_excludes(), 4, im["nieuw_bytes"])
-        stap(4, "klaar", detail=f"{fmt_bytes(im['nieuw_bytes'])} nieuw van {fmt_bytes(im['bytes'])}")
+        if wil_im:
+            stap(4, "bezig", 0)
+            kopieer(upl, os.path.join(werk, "immich"), link and os.path.join(link, "immich"),
+                    immich_excludes(), 4, im["nieuw_bytes"])
+            stap(4, "klaar", detail=f"{fmt_bytes(im['nieuw_bytes'])} nieuw van {fmt_bytes(im['bytes'])}")
+        else:
+            stap(4, "overgeslagen", detail="uitgeschakeld · vorige versie overgenomen" if neem_over("immich")
+                 else "uitgeschakeld")
         meter_klaar.set()
 
         # 6. afronden
@@ -807,6 +883,7 @@ def backup():
         schijf = shutil.disk_usage(mp)
         info.update(snapshots=snapshots(root), schijf_vrij=schijf.free, schijf_totaal=schijf.total,
                     bestandssysteem=SCHIJF_FS["type"])
+        zet(schijf_info=lees_schijf(mp, dev))
         ontkoppel()
         voeg_toe_aan_geschiedenis(info)
         if C["UITZETTEN_NA_AFLOOP"] == "1":
@@ -820,7 +897,8 @@ def backup():
                                         if C["UITZETTEN_NA_AFLOOP"] == "1" else
                                         "Wil je hem eruit halen? Tik eerst op 'Schijf uitzetten'."))
         log("Backup klaar: " + tekst)
-        push("Backup klaar", tekst, tags="white_check_mark")
+        if C["MELDING_KLAAR"] == "1":
+            push("Backup klaar", tekst, tags="white_check_mark")
     except InterruptedError:
         log("Backup gestopt")
         zet(fase="geannuleerd", eind=time.time(),
@@ -830,7 +908,8 @@ def backup():
     except Exception as e:
         log(f"FOUT: {e}")
         zet(fase="fout", eind=time.time(), melding=str(e))
-        push("Backup mislukt", str(e)[:300], tags="warning", prio="high")
+        if C["MELDING_FOUT"] == "1":
+            push("Backup mislukt", str(e)[:300], tags="warning", prio="high")
         voeg_toe_aan_geschiedenis({"tijd": dt.datetime.now().isoformat(timespec="seconds"), "status": "fout",
                                    "melding": str(e)[:300], "duur_sec": round(time.time() - begin),
                                    "nieuw_bytes": S["bytes_klaar"]})
@@ -846,6 +925,7 @@ def backup():
                     s["status"] = "fout" if S["fase"] == "fout" else "wacht"
         if S["schijf_gekoppeld"]:
             ontkoppel()  # een halve backup blijft staan; de volgende keer gaat hij daar verder
+        schijf_lock.release()
 
 
 def fmt_duur(sec):
@@ -857,6 +937,10 @@ def fmt_duur(sec):
         return f"{m} min"
     u, m = divmod(m, 60)
     return f"{u} u {m} min"
+
+
+def fmt_aantal(n):
+    return f"{int(n or 0):,}".replace(",", ".")
 
 
 def fmt_bytes(b):
@@ -894,9 +978,17 @@ def stop_backup():
 
 def schijf_wachter():
     vorige = None
+    vorige_uuid = None
     while True:
         dev = schijf_apparaat()
         aanwezig = dev is not None
+        uuid = schijf_uuid(dev) if aanwezig else None
+        if aanwezig and uuid != vorige_uuid and S["fase"] != "bezig":
+            # Nieuw ingeplugd, of opnieuw geformatteerd terwijl hij erin zat: opnieuw kijken wat erop staat.
+            threading.Thread(target=scan_schijf, args=(dev,), daemon=True).start()
+        if not aanwezig:
+            zet(schijf_info=None)
+        vorige_uuid = uuid
         if aanwezig != vorige:
             with lock:
                 S["schijf"] = aanwezig
@@ -1023,6 +1115,16 @@ def instellingen():
     return {k: C.get(k, DEFAULTS.get(k, "")) for k in INSTELBAAR}
 
 
+def vaste_info():
+    """Alleen-lezen gegevens voor de instellingenpagina."""
+    try:
+        upl = immich_info()[0]
+    except Exception:
+        upl = C["IMMICH_MAP"]
+    return {"immich_pad": upl, "mc_pad": C["MC_MAP"], "label": C["SCHIJF_LABEL"],
+            "koppelpunt": C["KOPPELPUNT"], "versie": VERSIE, "repo": C["GITHUB_REPO"]}
+
+
 def valideer(data):
     uit = {}
     for k, v in data.items():
@@ -1040,7 +1142,8 @@ def valideer(data):
                 raise ValueError(f"Ongeldige keuze voor {k}.")
         elif soort == "tekst":
             if not re.match(extra, v):
-                raise ValueError("Topic mag alleen letters, cijfers, - en _ bevatten.")
+                raise ValueError("Ongeldige ntfy-server (begin met https://)." if k == "NTFY_SERVER"
+                             else "Topic mag alleen letters, cijfers, - en _ bevatten.")
         uit[k] = v
     return uit
 
@@ -1082,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
         elif pad == "/api/log":
             self.json(200, list(LOG)[-150:])
         elif pad == "/api/instellingen":
-            self.json(200, instellingen())
+            self.json(200, {**instellingen(), "_info": vaste_info()})
         elif pad == "/manifest.json":
             self.stuur(200, json.dumps({
                 "name": "Backupknop", "short_name": "Backup", "start_url": "/", "display": "standalone",
@@ -1114,7 +1217,7 @@ class Handler(BaseHTTPRequestHandler):
                 if w:
                     schrijf_conf(w)
                     log("Instellingen aangepast: " + ", ".join(f"{k}={v}" for k, v in w.items()))
-                self.json(200, {"ok": True, "melding": "Opgeslagen", "instellingen": instellingen()})
+                self.json(200, {"ok": True, "melding": "Opgeslagen", "instellingen": {**instellingen(), "_info": vaste_info()}})
             except ValueError as e:
                 self.json(400, {"ok": False, "melding": str(e)})
         elif pad == "/api/testmelding":
@@ -1152,21 +1255,22 @@ PAGINA = r"""<!doctype html>
 <style>
 :root{--bg:#000;--kaart:#111;--lijn:#262626;--tekst:#f2f2f2;--dim:#8a8a8a;--rood:#d71921;--groen:#3ddc84;--oranje:#e8b04a}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--tekst);font-family:"Space Grotesk",system-ui,sans-serif;
- min-height:100vh;padding:calc(env(safe-area-inset-top) + 18px) 16px 48px;max-width:540px;margin:0 auto}
+html,body{overflow-x:hidden}
+body{background:var(--bg);color:var(--tekst);font-family:"Space Grotesk",system-ui,sans-serif;-webkit-text-size-adjust:100%;
+ min-height:100vh;padding:calc(env(safe-area-inset-top) + 14px) 12px 40px;max-width:540px;margin:0 auto}
 .kop{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:10px}
-.kop h1{font-family:Doto,monospace;font-weight:900;font-size:26px;letter-spacing:1px}
+.kop h1{font-family:Doto,monospace;font-weight:900;font-size:24px;letter-spacing:1px;flex:none}
 .kop .r{display:flex;align-items:center;gap:12px}
 .icoonknop{width:40px;height:40px;border-radius:50%;border:1px solid var(--lijn);background:transparent;color:var(--tekst);font-size:18px;padding:0;margin:0}
 .stip{width:10px;height:10px;border-radius:50%;background:var(--dim);display:inline-block;margin-right:8px;flex:none}
 .stip.aan{background:var(--groen);box-shadow:0 0 10px var(--groen)}
 .stip.bezig{background:var(--rood);animation:knip 1s infinite}
 @keyframes knip{50%{opacity:.25}}
-.schijf{font-size:14px;color:var(--dim);display:flex;align-items:center}
-.kaart{background:var(--kaart);border:1px solid var(--lijn);border-radius:22px;padding:20px;margin-bottom:12px}
+.schijf{font-size:13px;color:var(--dim);display:flex;align-items:center;white-space:nowrap}
+.kaart{background:var(--kaart);border:1px solid var(--lijn);border-radius:20px;padding:16px;margin-bottom:10px;min-width:0}
 .kaart h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:1.5px;font-weight:500;margin-bottom:14px;display:flex;justify-content:space-between}
-.groot{font-family:Doto,monospace;font-weight:900;font-size:80px;line-height:1;letter-spacing:-2px}
-.groot small{font-size:30px;color:var(--dim);letter-spacing:0}
+.groot{font-family:Doto,monospace;font-weight:900;font-size:clamp(44px,15vw,76px);line-height:1;letter-spacing:-1px;overflow-wrap:anywhere}
+.groot small{font-size:.38em;color:var(--dim);letter-spacing:0}
 .groot.oranje{color:var(--oranje)}
 .sub{color:var(--dim);font-size:15px;margin-top:8px;line-height:1.4}
 .balk{height:14px;margin:18px 0 14px;border-radius:7px;background:radial-gradient(circle,#333 2px,transparent 2.5px) 0 0/10px 14px;position:relative;overflow:hidden}
@@ -1174,11 +1278,11 @@ body{background:var(--bg);color:var(--tekst);font-family:"Space Grotesk",system-
 .balk.wit i{background:radial-gradient(circle,var(--tekst) 2.6px,transparent 3px) 0 0/10px 14px}
 .raster{display:grid;grid-template-columns:1fr 1fr;gap:14px 10px}
 .raster div span{display:block;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:1px}
-.raster div b{font-size:18px;font-weight:500}
+.raster>div{min-width:0}.raster div b{font-size:16px;font-weight:500;overflow-wrap:anywhere;display:block}
 .stappen{list-style:none}
 .stappen li{padding:9px 0;border-bottom:1px solid #1b1b1b}
 .stappen li:last-child{border:0}
-.sr{display:flex;align-items:center;gap:12px;font-size:16px;color:var(--dim)}
+.sr{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--dim)}.sr span{min-width:0}
 .sr::before{content:"";width:10px;height:10px;border-radius:50%;border:2px solid #444;flex:none}
 .sr .pct{margin-left:auto;font-family:Doto,monospace;font-weight:900;font-size:18px}
 li.bezig .sr,li.klaar .sr{color:var(--tekst)}
@@ -1189,8 +1293,8 @@ li.overgeslagen .sr span{text-decoration:line-through}
 .mini{height:3px;background:#222;border-radius:2px;margin:8px 0 0 22px;overflow:hidden}
 .mini i{display:block;height:100%;background:var(--rood);transition:width .8s}
 li.klaar .mini i{background:var(--tekst)}
-.detail{font-size:13px;color:var(--dim);margin:5px 0 0 22px}
-button{border:0;border-radius:999px;padding:18px;font:700 17px "Space Grotesk",sans-serif;background:var(--tekst);color:#000;cursor:pointer;width:100%;margin-top:6px}
+.detail{font-size:12.5px;color:var(--dim);margin:5px 0 0 20px;overflow-wrap:anywhere}
+button{border:0;border-radius:999px;padding:16px;font:700 17px "Space Grotesk",sans-serif;background:var(--tekst);color:#000;cursor:pointer;width:100%;margin-top:6px}
 button.stil{background:transparent;color:var(--tekst);border:1px solid var(--lijn)}
 button.klein{padding:10px 16px;font-size:14px;width:auto;margin:0}
 button:disabled{opacity:.35}
@@ -1198,34 +1302,57 @@ button:disabled{opacity:.35}
 .melding{font-size:16px;line-height:1.45}.melding.fout{color:#ff6b6b}
 .waarsch{font-size:13px;color:var(--oranje);margin-top:10px;line-height:1.5}
 .verborgen{display:none!important}
-.tabel{width:100%;border-collapse:collapse;font-size:15px}
+.tabel{width:100%;border-collapse:collapse;font-size:14px;table-layout:fixed}.tabel td:first-child{width:46%}
 .tabel td{padding:7px 0;border-bottom:1px solid #1b1b1b}.tabel tr:last-child td{border:0}
 .tabel td:nth-child(2),.tabel td:nth-child(3){text-align:right;color:var(--dim)}
 .tabel td b{color:var(--tekst);font-weight:500}
-.grafiek{display:flex;align-items:flex-end;gap:5px;height:90px;margin:4px 0 10px}
-.grafiek div{flex:1;background:#333;border-radius:4px 4px 0 0;min-height:3px;position:relative}
+.grafiek{display:flex;align-items:flex-end;gap:6px;height:80px;margin:4px 0 10px;border-bottom:1px solid #262626}
+.grafiek div{flex:0 1 22px;background:#333;border-radius:4px 4px 0 0;min-height:3px}
 .grafiek div.ok{background:var(--tekst)}.grafiek div.fout{background:var(--rood)}
 .hist{list-style:none;font-size:14px}
-.hist li{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #1b1b1b;color:var(--dim)}
+.hist li{display:flex;justify-content:space-between;gap:8px;padding:7px 0;flex-wrap:wrap;border-bottom:1px solid #1b1b1b;color:var(--dim)}
 .hist li b{color:var(--tekst);font-weight:500}.hist li:last-child{border:0}
 .hist .x{color:var(--rood)}
 .logboek{font:12px/1.5 ui-monospace,monospace;color:#9a9a9a;white-space:pre-wrap;max-height:300px;overflow:auto;background:#0a0a0a;border-radius:12px;padding:12px}
 .updatebalk{background:var(--rood);color:#fff;border-radius:18px;padding:14px 16px;margin-bottom:12px;display:flex;align-items:center;gap:12px;font-size:15px}
-.updatebalk div{flex:1}.updatebalk button{background:#fff;color:#000}
-/* instellingen */
-.laag{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:5;display:flex;align-items:flex-end;justify-content:center}
-.blad{background:#0d0d0d;border:1px solid var(--lijn);border-radius:26px 26px 0 0;width:100%;max-width:540px;max-height:92vh;overflow:auto;padding:22px 18px calc(24px + env(safe-area-inset-bottom))}
-.blad h3{font-family:Doto,monospace;font-weight:900;font-size:22px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
-.inst{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:14px 0;border-bottom:1px solid #1b1b1b}
-.inst label{font-size:15px}.inst small{display:block;color:var(--dim);font-size:12.5px;margin-top:3px;line-height:1.35}
-.inst input[type=number],.inst input[type=text],.inst select{background:#1a1a1a;border:1px solid var(--lijn);color:var(--tekst);border-radius:12px;padding:10px;font:16px "Space Grotesk",sans-serif;width:110px}
-.inst input[type=text]{width:100%;margin-top:8px}
-.inst.kolom{display:block}
-.schakel{position:relative;width:52px;height:30px;flex:none}
-.schakel input{opacity:0;width:0;height:0}
-.schakel span{position:absolute;inset:0;background:#333;border-radius:15px;transition:.2s}
-.schakel span::after{content:"";position:absolute;width:24px;height:24px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
-.schakel input:checked+span{background:var(--rood)}.schakel input:checked+span::after{left:25px}
+.updatebalk div{flex:1;min-width:0}.updatebalk button{background:#fff;color:#000}
+/* instellingen: opgezet als een klassiek backupprogramma (groepen, vinkjes, Annuleren/Opslaan) */
+.inst-pag{position:fixed;inset:0;background:#000;z-index:5;overflow:auto;-webkit-overflow-scrolling:touch}
+.inst-kop{position:sticky;top:0;background:rgba(0,0,0,.92);backdrop-filter:blur(8px);display:grid;grid-template-columns:80px 1fr 80px;
+ align-items:center;padding:calc(env(safe-area-inset-top) + 10px) 8px 10px;border-bottom:1px solid #1e1e1e;z-index:2}
+.inst-kop b{text-align:center;font-size:16px;font-weight:600}
+.inst-kop a{color:var(--rood);font-size:15px;padding:6px 8px;cursor:pointer}
+.inst-inhoud{max-width:540px;margin:0 auto;padding:6px 12px 110px}
+.groep-kop{font-size:12px;color:#7a7a7a;letter-spacing:.6px;text-transform:uppercase;margin:22px 4px 6px}
+.groep{background:#121212;border:1px solid #1f1f1f;border-radius:12px;overflow:hidden}
+.rij{display:flex;align-items:center;gap:12px;min-height:48px;padding:10px 14px;border-bottom:1px solid #1f1f1f;font-size:15px}
+.rij:last-child{border-bottom:0}
+.rij .lbl{flex:1;min-width:0}
+.rij .lbl small{display:block;color:#777;font-size:12px;margin-top:2px;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+.rij .waarde{color:#8a8a8a;font-size:14px;font-family:ui-monospace,monospace}
+.rij.vink{cursor:pointer}
+.groep-voet{font-size:12px;color:#6d6d6d;margin:6px 4px 0;line-height:1.4}
+.vakje{appearance:none;-webkit-appearance:none;width:20px;height:20px;border:1.5px solid #5a5a5a;border-radius:4px;margin:0;flex:none;display:grid;place-content:center;background:#0b0b0b}
+.vakje:checked{background:var(--rood);border-color:var(--rood)}
+.vakje:checked::after{content:"";width:5px;height:10px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg) translate(-1px,-1px)}
+.rij input[type=number],.rij input[type=text],.rij input[type=url],.rij select{background:#0b0b0b;border:1px solid #2c2c2c;color:var(--tekst);
+ border-radius:6px;padding:7px 9px;font:15px "Space Grotesk",sans-serif;flex:none}
+.rij input[type=number]{width:70px;text-align:right}
+.rij input[type=text],.rij input[type=url]{width:58%;font-family:ui-monospace,monospace;font-size:13.5px}
+.rij select{max-width:58%}
+.eenheid{color:#777;font-size:14px}
+.segment{display:flex;border:1px solid #2c2c2c;border-radius:6px;overflow:hidden;flex:none}
+.segment label{padding:7px 12px;font-size:14px;color:#aaa;cursor:pointer;border-right:1px solid #2c2c2c}
+.segment label:last-child{border-right:0}
+.segment input{display:none}
+.segment input:checked+span{color:#fff}
+.segment label:has(input:checked){background:#2a2a2a}
+.linkknop{background:none;border:0;color:var(--rood);font:15px "Space Grotesk",sans-serif;padding:0;width:auto;margin:0;cursor:pointer;text-align:left}
+.inst-onder{position:fixed;left:0;right:0;bottom:0;background:rgba(0,0,0,.94);border-top:1px solid #1e1e1e;
+ padding:10px 12px calc(10px + env(safe-area-inset-bottom));display:flex;gap:10px;justify-content:center;z-index:6}
+.inst-onder button{max-width:260px;padding:13px;font-size:15px;border-radius:10px;margin:0}
+.inst-onder .annuleer{background:#1c1c1c;color:var(--tekst)}
+.inst-onder .bewaar{background:var(--rood);color:#fff}
 .toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%);background:#fff;color:#000;padding:12px 18px;border-radius:999px;font-size:14px;z-index:9;max-width:90%;text-align:center}
 .voet{text-align:center;color:#555;font-size:12px;margin-top:18px}
 details summary{cursor:pointer;list-style:none}
@@ -1270,14 +1397,14 @@ details summary{cursor:pointer;list-style:none}
   </div>
 </div>
 
-<div class="kaart verborgen" id="kaartSchijf"><h2>Backupschijf</h2>
+<div class="kaart verborgen" id="kaartSchijf"><h2>Backupschijf <span id="sFs"></span></h2>
   <div class="sub" style="margin:0" id="schijfInfo"></div>
   <div class="balk wit"><i id="schijfBalk"></i></div>
   <div class="raster">
-    <div><span>Bewaarde backups</span><b id="sAantal">–</b></div>
-    <div><span>Past er nog bij</span><b id="sPast">–</b></div>
+    <div><span>Vrij</span><b id="sVrij">–</b></div>
+    <div><span>Backups</span><b id="sAantal">–</b></div>
   </div>
-  <div class="sub" id="sLijst" style="font-size:13px"></div>
+  <ul class="hist" id="sLijst" style="margin-top:12px"></ul>
 </div>
 
 <div class="kaart verborgen" id="kaartHist"><h2>Geschiedenis <span>nieuw per backup</span></h2>
@@ -1288,35 +1415,75 @@ details summary{cursor:pointer;list-style:none}
 
 <div class="voet" id="voet"></div>
 
-<div class="laag verborgen" id="laag" onclick="if(event.target===this)sluitInst()"><div class="blad">
-  <h3>INSTELLINGEN <button class="icoonknop" onclick="sluitInst()">✕</button></h3>
-  <div class="inst"><div><label>Starten bij insteken</label><small>Backup begint vanzelf zodra de schijf erin zit.</small></div>
-    <label class="schakel"><input type="checkbox" id="i_AUTO_START"><span></span></label></div>
-  <div class="inst"><div><label>Melding bij insteken</label><small>"Backupschijf gevonden, tik om te starten."</small></div>
-    <label class="schakel"><input type="checkbox" id="i_MELDING_INPLUGGEN"><span></span></label></div>
-  <div class="inst"><div><label>Herinnering na … dagen</label><small>Melding ('s avonds) als je backup ouder is. 0 = uit.</small></div>
-    <input type="number" id="i_HERINNERING_DAGEN" min="0" max="365" inputmode="numeric"></div>
-  <div class="inst"><div><label>Aantal backups bewaren</label><small>Oudste verdwijnt als dit aantal bereikt is. Ongewijzigde bestanden kosten geen extra ruimte.</small></div>
-    <input type="number" id="i_BEWAAR_AANTAL" min="1" max="50" inputmode="numeric"></div>
-  <div class="inst"><div><label>Tempo</label><small>Rustig: server merkt er niks van, backup duurt langer.</small></div>
-    <select id="i_TEMPO"><option value="rustig">Rustig</option><option value="normaal">Normaal</option><option value="snel">Snel</option></select></div>
-  <div class="inst"><div><label>Thumbnails overslaan</label><small>Immich maakt thumbnails en omgezette video's zelf opnieuw. Scheelt veel ruimte.</small></div>
-    <label class="schakel"><input type="checkbox" id="i_IMMICH_CACHE_OVERSLAAN"><span></span></label></div>
-  <div class="inst"><div><label>Minecraft veilig opslaan</label><small>save-off/save-all tijdens kopiëren. Server blijft online. Aanbevolen.</small></div>
-    <label class="schakel"><input type="checkbox" id="i_MC_PAUZEREN"><span></span></label></div>
-  <div class="inst"><div><label>Schijf uitzetten na afloop</label><small>Dan moet je hem uit- en weer inpluggen voor een volgende backup.</small></div>
-    <label class="schakel"><input type="checkbox" id="i_UITZETTEN_NA_AFLOOP"><span></span></label></div>
-  <div class="inst kolom"><div><label>ntfy-topic (pushmeldingen)</label><small>Abonneer je in de ntfy-app op dit topic. Leeg = geen meldingen.</small></div>
-    <input type="text" id="i_NTFY_TOPIC" autocapitalize="off" autocorrect="off" spellcheck="false">
-    <button class="stil klein" style="margin-top:10px" onclick="testMelding()">Testmelding sturen</button></div>
-  <button onclick="opslaan()" style="margin-top:18px">Opslaan</button>
-  <div class="inst" style="border:0;margin-top:10px"><div><label>Programma-update</label><small id="versieInfo"></small></div>
-    <button class="stil klein" onclick="checkUpdate()">Controleren</button></div>
-</div></div>
+<div class="inst-pag verborgen" id="laag">
+ <div class="inst-kop"><a onclick="sluitInst()">‹ Terug</a><b>Instellingen</b><span></span></div>
+ <div class="inst-inhoud">
+
+  <div class="groep-kop">Bronnen</div>
+  <div class="groep">
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="BRON_IMMICH"><span class="lbl">Immich (foto's, video's, database)<small id="infoImmich"></small></span></label>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="BRON_MC"><span class="lbl">Minecraft-server<small id="infoMc"></small></span></label>
+  </div>
+  <div class="groep-kop">Uitsluiten</div>
+  <div class="groep">
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="IMMICH_CACHE_OVERSLAAN"><span class="lbl">Miniaturen en transcodes<small>thumbs/  encoded-video/</small></span></label>
+  </div>
+  <div class="groep-voet">Immich maakt deze zelf opnieuw aan na het terugzetten.</div>
+
+  <div class="groep-kop">Planning</div>
+  <div class="groep">
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="AUTO_START"><span class="lbl">Starten bij aansluiten van de schijf</span></label>
+   <div class="rij"><span class="lbl">Herinnering na</span><input type="number" data-k="HERINNERING_DAGEN" min="0" max="365" inputmode="numeric"><span class="eenheid">dagen</span></div>
+  </div>
+  <div class="groep-voet">0 = geen herinnering. Wordt 's avonds verstuurd.</div>
+
+  <div class="groep-kop">Rotatie</div>
+  <div class="groep">
+   <div class="rij"><span class="lbl">Aantal versies bewaren</span><input type="number" data-k="BEWAAR_AANTAL" min="1" max="50" inputmode="numeric"></div>
+  </div>
+  <div class="groep-voet">De oudste versie wordt verwijderd zodra het maximum is bereikt.</div>
+
+  <div class="groep-kop">Doel</div>
+  <div class="groep">
+   <div class="rij"><span class="lbl">Schijflabel</span><span class="waarde" id="infoLabel"></span></div>
+   <div class="rij"><span class="lbl">Koppelpunt</span><span class="waarde" id="infoKoppel"></span></div>
+   <div class="rij"><span class="lbl">Na voltooien</span><select data-k="UITZETTEN_NA_AFLOOP"><option value="0">Aangesloten laten</option><option value="1">Uitwerpen</option></select></div>
+  </div>
+
+  <div class="groep-kop">Minecraft</div>
+  <div class="groep">
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="MC_PAUZEREN"><span class="lbl">Wereld bevriezen tijdens kopiëren<small>save-off · save-all flush · save-on</small></span></label>
+  </div>
+
+  <div class="groep-kop">Prestaties</div>
+  <div class="groep">
+   <div class="rij"><span class="lbl">I/O-prioriteit</span>
+    <div class="segment"><label><input type="radio" name="TEMPO" value="rustig"><span>Laag</span></label><label><input type="radio" name="TEMPO" value="normaal"><span>Normaal</span></label><label><input type="radio" name="TEMPO" value="snel"><span>Hoog</span></label></div></div>
+  </div>
+
+  <div class="groep-kop">Meldingen (ntfy)</div>
+  <div class="groep">
+   <div class="rij"><span class="lbl">Server</span><input type="url" data-k="NTFY_SERVER" autocapitalize="off" spellcheck="false"></div>
+   <div class="rij"><span class="lbl">Topic</span><input type="text" data-k="NTFY_TOPIC" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="uit"></div>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="MELDING_INPLUGGEN"><span class="lbl">Schijf aangesloten</span></label>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="MELDING_KLAAR"><span class="lbl">Backup voltooid</span></label>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="MELDING_FOUT"><span class="lbl">Backup mislukt</span></label>
+   <div class="rij"><button class="linkknop" onclick="testMelding()">Testmelding versturen</button></div>
+  </div>
+
+  <div class="groep-kop">Over</div>
+  <div class="groep">
+   <div class="rij"><span class="lbl">Versie</span><span class="waarde" id="infoVersie"></span></div>
+   <div class="rij"><span class="lbl">Bron</span><span class="waarde" id="infoRepo"></span></div>
+   <div class="rij"><button class="linkknop" onclick="checkUpdate()">Controleren op updates</button><span class="waarde" id="versieInfo" style="margin-left:auto"></span></div>
+  </div>
+ </div>
+ <div class="inst-onder"><button class="annuleer" onclick="sluitInst()">Annuleren</button><button class="bewaar" onclick="opslaan()">Opslaan</button></div>
+</div>
 
 <script>
 const $=id=>document.getElementById(id);
-const gb=b=>{b=b||0;return b>=1e12?(b/1e12).toFixed(2)+' TB':b>=1e9?(b/1e9).toFixed(1)+' GB':b>=1e6?(b/1e6).toFixed(0)+' MB':(b/1e3).toFixed(0)+' kB'};
+const gb=b=>{b=b||0;const f=(x,d,e)=>x.toFixed(d).replace('.',',')+' '+e;return b>=1e12?f(b/1e12,2,'TB'):b>=1e9?f(b/1e9,1,'GB'):b>=1e6?f(b/1e6,0,'MB'):f(b/1e3,0,'kB')};
 const num=n=>(n||0).toLocaleString('nl-NL');
 const duur=s=>{s=Math.round(s||0);if(s<60)return s+' s';const m=Math.round(s/60);if(m<60)return m+' min';return Math.floor(m/60)+' u '+(m%60)+' min'};
 const klok=t=>new Date(t).toLocaleTimeString('nl-NL',{hour:'2-digit',minute:'2-digit'});
@@ -1338,14 +1505,15 @@ function render(s){
   if(s.update)$('updatetekst').innerHTML='<b>Versie '+s.update.versie+'</b> is beschikbaar'+(s.update.notities?'<br><span style="opacity:.85;font-size:13px">'+s.update.notities.replace(/\n/g,'<br>')+'</span>':'');
   if(s.update_bezig&&!updateBusy){updateBusy=true;$('updatetekst').textContent='Update installeren…'}
 
-  const l=s.laatste, herin=+(inst.HERINNERING_DAGEN||0);
+  const l=s.laatste, si=s.schijf_info, herin=+(inst.HERINNERING_DAGEN||0);
   if(!bezig){
     const g=$('idleGroot');g.classList.remove('oranje');
     if(s.fase==='klaar'){g.innerHTML='KLAAR';$('idleSub').textContent='Duurde '+duur(s.eind-s.start)+' · '+gb(s.bytes_klaar)+' nieuw';}
     else if(l){const d=dagenGeleden(l.tijd);
       g.innerHTML=d===0?'VANDAAG':d+'<small> '+(d===1?'dag':'dagen')+'</small>';
       if(herin&&d>=herin)g.classList.add('oranje');
-      $('idleSub').textContent=(d===0?'Laatste backup om '+klok(l.tijd):'sinds de laatste backup ('+dagNaam(l.tijd)+')')+(s.schijf?'':'. Steek de backupschijf in de server.');}
+      $('idleSub').textContent=(d===0?'Laatste backup om '+klok(l.tijd):'sinds de laatste backup ('+dagNaam(l.tijd)+')')+
+        (!s.schijf?'. Steek de backupschijf in de server.':(si&&si.snapshots&&!si.snapshots.length?'. Op deze schijf staat nog geen backup.':''));}
     else{g.textContent='--';$('idleSub').textContent=s.schijf?'Nog nooit een backup gemaakt.':'Nog nooit een backup gemaakt. Steek de backupschijf in de server.';}
     $('knopStart').disabled=!s.schijf||s.update_bezig;
     $('knopStart').textContent=s.fase==='fout'?'Opnieuw proberen':s.fase==='geannuleerd'?'Verder gaan':'Backup maken';
@@ -1377,23 +1545,26 @@ function render(s){
       '<tr><td><b>Minecraft</b><br><span style="color:var(--dim);font-size:13px">'+num(mc.bestanden)+' bestanden</span></td><td>'+num(mc.nieuw_bestanden)+'<br>'+gb(mc.nieuw_bytes)+'</td><td>'+gb(mc.bytes)+'</td></tr>';
     $('lDuur').textContent=duur(l.duur_sec);
     $('lSnel').textContent=l.duur_sec?gb(l.nieuw_bytes/l.duur_sec)+'/s':'–';
-    // schijf
-    toon('kaartSchijf',!!l.schijf_totaal&&!bezig);
-    if(l.schijf_totaal){const gebruikt=l.schijf_totaal-l.schijf_vrij;
-      $('schijfInfo').textContent=gb(gebruikt)+' gebruikt van '+gb(l.schijf_totaal)+' · '+gb(l.schijf_vrij)+' vrij'+(l.bestandssysteem?' · '+(l.bestandssysteem==='ntfs'?'NTFS (leesbaar op Windows)':l.bestandssysteem):'');
-      $('schijfBalk').style.width=(100*gebruikt/l.schijf_totaal)+'%';
-      $('sAantal').textContent=((l.snapshots||[]).length||l.aantal_backups||'?')+' van '+(inst.BEWAAR_AANTAL||'?');
-      const ok=hist.filter(h=>h.status==='klaar'&&h.nieuw_bytes>0).slice(0,10);
-      const gem=ok.length?ok.reduce((a,h)=>a+h.nieuw_bytes,0)/ok.length:0;
-      $('sPast').textContent=gem?'± '+Math.floor(l.schijf_vrij/Math.max(gem,1e9))+' backups':'–';
-      $('sLijst').textContent=(l.snapshots||[]).slice().reverse().map(n=>{const m=n.match(/(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)/);return m?dagNaam(m[1]+'-'+m[2]+'-'+m[3]+'T'+m[4]+':'+m[5])+' '+m[4]+':'+m[5]:n}).join(' · ');}
+  }
+  // schijf: wat er nu echt op de aangesloten schijf staat
+  toon('kaartSchijf',!bezig&&s.schijf&&!!si);
+  if(si&&si.fout){$('schijfInfo').textContent='Kon de schijf niet lezen: '+si.fout;$('sFs').textContent='';$('schijfBalk').style.width='0';$('sVrij').textContent='–';$('sAantal').textContent='–';$('sLijst').innerHTML=''}
+  else if(si){
+    $('sFs').textContent=si.fs==='ntfs'?'NTFS · ook voor Windows':si.fs;
+    $('schijfInfo').textContent=gb(si.gebruikt)+' gebruikt van '+gb(si.totaal);
+    $('schijfBalk').style.width=(100*si.gebruikt/si.totaal)+'%';
+    $('sVrij').textContent=gb(si.vrij);
+    $('sAantal').textContent=si.snapshots.length+' van '+(inst.BEWAAR_AANTAL||'?');
+    $('sLijst').innerHTML=si.snapshots.length?si.snapshots.slice().reverse().map(n=>{const m=n.match(/(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)/);
+      return '<li><b>'+(m?dagNaam(m[1]+'-'+m[2]+'-'+m[3]+'T'+m[4]+':'+m[5]):n)+'</b><span>'+(m?m[4]+':'+m[5]:'')+'</span></li>'}).join('')
+      :'<li><span>Nog geen backups op deze schijf.</span></li>';
   }
   $('voet').textContent='Backupknop '+s.versie;
   if(vorigeFase!==null&&vorigeFase!==s.fase)laadHist();
   vorigeFase=s.fase;
 }
 function renderHist(){
-  toon('kaartHist',hist.length>0);
+  toon('kaartHist',hist.length>0);toon('grafiek',hist.length>1);
   const r=hist.slice(0,14).reverse(),max=Math.max(1,...r.map(h=>h.nieuw_bytes||0));
   $('grafiek').innerHTML=r.map(h=>'<div class="'+(h.status==='klaar'?'ok':'fout')+'" style="height:'+Math.max(3,90*(h.nieuw_bytes||0)/max)+'px" title="'+gb(h.nieuw_bytes)+'"></div>').join('');
   $('hist').innerHTML=hist.slice(0,8).map(h=>'<li><span><b>'+dagNaam(h.tijd)+'</b> '+klok(h.tijd)+'</span><span>'+
@@ -1407,14 +1578,23 @@ async function laadLog(){const l=await (await fetch('/api/log')).json();$('logbo
 async function start(){$('knopStart').disabled=true;const r=await api('/api/start',{});if(!r.ok)toast(r.melding);ververs()}
 async function stoppen(){if(confirm('Backup stoppen? Wat al gekopieerd is blijft staan; de volgende keer gaat hij verder.')){await api('/api/stop',{});ververs()}}
 async function uitzetten(){const r=await api('/api/uitzetten',{});toast(r.melding||'Klaar');ververs()}
-function openInst(){for(const k in inst){const e=$('i_'+k);if(!e)continue;if(e.type==='checkbox')e.checked=inst[k]==='1';else e.value=inst[k]}
-  $('versieInfo').textContent='Je hebt versie '+$('voet').textContent.replace('Backupknop ','')+'.';toon('laag',true)}
-function sluitInst(){toon('laag',false)}
-async function opslaan(){const d={};for(const k in inst){const e=$('i_'+k);if(!e)continue;d[k]=e.type==='checkbox'?(e.checked?'1':'0'):e.value}
-  const r=await api('/api/instellingen',d);toast(r.melding);if(r.ok){inst=r.instellingen;sluitInst();ververs()}}
-async function testMelding(){await opslaan();const r=await api('/api/testmelding',{});toast(r.melding)}
-async function checkUpdate(){$('versieInfo').textContent='Controleren…';const r=await api('/api/update/check',{});
-  $('versieInfo').textContent=r.update?'Versie '+r.update.versie+' is beschikbaar.':'Je hebt de nieuwste versie.';if(r.update){sluitInst();ververs()}}
+function velden(){return document.querySelectorAll('#laag [data-k]')}
+function openInst(){
+  velden().forEach(e=>{const v=inst[e.dataset.k];if(v===undefined)return;if(e.type==='checkbox')e.checked=v==='1';else e.value=v});
+  document.querySelectorAll('#laag input[name=TEMPO]').forEach(e=>e.checked=e.value===inst.TEMPO);
+  const i=inst._info||{};
+  $('infoImmich').textContent=i.immich_pad||'';$('infoMc').textContent=i.mc_pad||'';
+  $('infoLabel').textContent=i.label||'';$('infoKoppel').textContent=i.koppelpunt||'';
+  $('infoVersie').textContent=i.versie||'';$('infoRepo').textContent=i.repo||'';$('versieInfo').textContent='';
+  toon('laag',true);document.body.style.overflow='hidden'}
+function sluitInst(){toon('laag',false);document.body.style.overflow=''}
+function verzamel(){const d={};velden().forEach(e=>d[e.dataset.k]=e.type==='checkbox'?(e.checked?'1':'0'):e.value.trim());
+  const t=document.querySelector('#laag input[name=TEMPO]:checked');if(t)d.TEMPO=t.value;return d}
+async function opslaan(sluiten=true){const r=await api('/api/instellingen',verzamel());toast(r.melding);
+  if(r.ok){inst=r.instellingen;if(sluiten)sluitInst();ververs()}return r.ok}
+async function testMelding(){if(!await opslaan(false))return;const r=await api('/api/testmelding',{});toast(r.melding)}
+async function checkUpdate(){$('versieInfo').textContent='Bezig…';const r=await api('/api/update/check',{});
+  $('versieInfo').textContent=r.update?r.update.versie+' beschikbaar':'Up-to-date';if(r.update){setTimeout(sluitInst,900);ververs()}}
 async function updaten(){if(!confirm('Nieuwe versie installeren? Backupknop herstart even.'))return;
   updateBusy=true;$('updatetekst').textContent='Update installeren…';const r=await api('/api/update/installeer',{});toast(r.melding);
   if(r.ok)setTimeout(()=>location.reload(),6000);else updateBusy=false}

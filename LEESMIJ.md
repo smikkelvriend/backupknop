@@ -27,17 +27,16 @@ sudo /opt/backupknop/schijf-voorbereiden.sh
 Alleen wat nieuw of gewijzigd is wordt gekopieerd. Toch is elke backup op de schijf een complete kopie van dat moment, en er blijven er een aantal bewaard (dat stel je in).
 
 ## Instellingen (tandwiel)
-| Instelling | Wat het doet |
+| Groep | Instelling |
 |---|---|
-| Starten bij insteken | De backup begint vanzelf als de schijf erin gaat |
-| Melding bij insteken | Melding "tik om te starten" |
-| Herinnering na … dagen | 's Avonds een melding als je laatste backup te oud is |
-| Aantal backups bewaren | Hoeveel momentopnames er op de schijf blijven |
-| Tempo | Rustig, normaal of snel (rustig = server merkt er niets van) |
-| Thumbnails overslaan | Immich maakt die zelf opnieuw; scheelt ruimte |
-| Minecraft veilig opslaan | save-off/save-all tijdens het kopiëren |
-| Schijf uitzetten na afloop | Stroom eraf na de backup (dan opnieuw insteken voor de volgende) |
-| ntfy-topic | Voor pushmeldingen in de ntfy-app, met een testknop |
+| Bronnen | Immich (foto's, video's, database) en Minecraft-server, elk aan of uit. Een uitgezette bron neemt de vorige versie mee, zodat elke backup compleet blijft |
+| Uitsluiten | Miniaturen en transcodes (`thumbs/`, `encoded-video/`) |
+| Planning | Starten bij aansluiten van de schijf; herinnering na X dagen |
+| Rotatie | Aantal versies bewaren |
+| Doel | Schijflabel, koppelpunt, na voltooien aangesloten laten of uitwerpen |
+| Minecraft | Wereld bevriezen tijdens het kopiëren (save-off / save-all flush / save-on) |
+| Prestaties | I/O-prioriteit: laag, normaal of hoog |
+| Meldingen | ntfy-server en -topic; melding bij schijf aangesloten, backup voltooid en backup mislukt |
 
 ## De schijf op Windows bekijken
 Maak de schijf met `schijf-voorbereiden.sh` en kies **NTFS**. Dan kun je hem gewoon in je laptop steken en de backups in Verkenner openen. De nieuwste backup staat in `LAATSTE.txt`.
