@@ -1,0 +1,17 @@
+# Wijzigingen
+
+## 1.2
+- Percentage en details bij elke stap (ook bij berekenen en de database-dump)
+- Schijf blijft na een backup gewoon zichtbaar; nieuwe knop "Schijf uitzetten"
+- Nieuwe kaarten: laatste backup per onderdeel, schijfruimte, geschiedenis met grafiek, logboek
+- Instellingen via het tandwiel: starten bij insteken, herinnering, tempo, bewaren, meldingen en meer
+- Updates installeren vanaf de pagina (via GitHub)
+- Bugfixes: Minecraft-autosave altijd weer aan (ook na herstart), stoppen werkt nu in elke stap,
+  duidelijke foutmelding bij een volle schijf, schijf netjes ontkoppeld na onderbreking
+
+## 1.1
+- Voortgang gemeten via de schijf (werkt ook als rsync niets meldt)
+- Afgebroken backup gaat verder waar hij was
+
+## 1.0
+- Eerste versie
