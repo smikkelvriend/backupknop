@@ -14,7 +14,7 @@ command -v docker >/dev/null || { echo "Docker niet gevonden. Die heb je ook voo
 docker compose version >/dev/null 2>&1 || { echo "'docker compose' werkt niet. Installeer de compose-plugin (apt-get install docker-compose-plugin)."; exit 1; }
 
 wachtwoord() { head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
-poort_vrij() { ! ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .; }
+poort_vrij() { ! ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q . && ! grep -rqs "$1" /opt/minecraft/plugins/squaremap/config.yml; }   # 8080 = standaard van squaremap
 
 install -d -m 755 "$MAP"
 install -d -m 750 -o 33 -g 33 "$MAP/app" "$MAP/data"   # 33 = www-data in de Nextcloud-container
@@ -22,7 +22,7 @@ install -d -m 700 "$MAP/db"
 
 if [ ! -f "$MAP/.env" ]; then
   echo "==> Instellingen maken in $MAP/.env"
-  POORT=8080; while ! poort_vrij "$POORT"; do POORT=$((POORT + 1)); done
+  POORT=8081; while ! poort_vrij "$POORT"; do POORT=$((POORT + 1)); done
   TSIP=$(tailscale ip -4 2>/dev/null | head -1 || true)
   TSNAAM=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)
   LANIP=$(hostname -I | awk '{print $1}')
