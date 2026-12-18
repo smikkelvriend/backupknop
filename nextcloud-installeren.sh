@@ -37,12 +37,17 @@ POSTGRES_USER=nextcloud
 POSTGRES_PASSWORD=$(wachtwoord)
 NEXTCLOUD_ADMIN_USER=admin
 NEXTCLOUD_ADMIN_PASSWORD=$ADMINWW
-NEXTCLOUD_TRUSTED_DOMAINS=$DOMEINEN
+NEXTCLOUD_TRUSTED_DOMAINS="$DOMEINEN"
 EOF
   umask 022
-  NIEUW=1
 fi
-set -a; . "$MAP/.env"; set +a
+# .env niet als bash-script inlezen (de lijst met domeinen bevat spaties); alleen wat we nodig hebben.
+lees() { grep -m1 "^$1=" "$MAP/.env" | cut -d= -f2- | sed 's/^"//; s/"$//'; }
+NC_POORT=$(lees NC_POORT)
+NEXTCLOUD_ADMIN_USER=$(lees NEXTCLOUD_ADMIN_USER)
+NEXTCLOUD_ADMIN_PASSWORD=$(lees NEXTCLOUD_ADMIN_PASSWORD)
+# Nog nooit afgerond geïnstalleerd? Dan aan het eind de inloggegevens laten zien.
+grep -qs "'installed' => true" "$MAP/app/config/config.php" || NIEUW=1
 
 echo "==> docker-compose.yml"
 cat > "$MAP/docker-compose.yml" <<'EOF'
