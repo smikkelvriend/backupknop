@@ -1,10 +1,18 @@
 # Backupknop
 
-Backup van je Immich-foto's en je Minecraft-server naar een externe schijf. Je start hem vanaf je telefoon en ziet daar ook de voortgang.
+Backup van je Immich-foto's, je Minecraft-server en je Nextcloud naar een externe schijf. Je start hem vanaf je telefoon en ziet daar ook de voortgang.
 
 **Alles blijft gewoon aan tijdens de backup:**
 - **Minecraft** blijft online. Backupknop slaat de wereld eerst op (`save-all flush`) en zet het automatisch opslaan even uit (`save-off`) zolang de wereld gekopieerd wordt. Daarna gaat het weer aan, ook na een fout, een stop of een herstart.
 - **Immich** blijft draaien. De database wordt live gedumpt met `pg_dumpall`; dat geeft altijd een kloppende momentopname.
+- **Nextcloud** blijft ook draaien: eerst de database (live dump), dan de bestanden. Wil je een perfect kloppende kopie, zet dan **Onderhoudsmodus tijdens kopiëren** aan; Nextcloud is dan even niet bereikbaar.
+
+## Nextcloud installeren (je eigen Google Drive)
+Op de server, ook vanaf je telefoon via Termius:
+```bash
+curl -fsSL https://raw.githubusercontent.com/smikkelvriend/backupknop/main/nextcloud-installeren.sh | sudo bash
+```
+Dit zet Nextcloud met Docker in `/opt/nextcloud` (bestanden in `data/`, database in een eigen container). Aan het eind zie je het adres, de gebruikersnaam en het wachtwoord. Installeer op je telefoon de app **Nextcloud** uit de Play Store en vul dat adres in. Backupknop neemt Nextcloud daarna vanzelf mee.
 
 ## Installeren of bijwerken
 
@@ -29,12 +37,13 @@ Alleen wat nieuw of gewijzigd is wordt gekopieerd. Toch is elke backup op de sch
 ## Instellingen (tandwiel)
 | Groep | Instelling |
 |---|---|
-| Bronnen | Immich (foto's, video's, database) en Minecraft-server, elk aan of uit. Een uitgezette bron neemt de vorige versie mee, zodat elke backup compleet blijft |
-| Uitsluiten | Miniaturen en transcodes (`thumbs/`, `encoded-video/`) |
+| Bronnen | Immich (foto's, video's, database), Minecraft-server en Nextcloud, elk aan of uit. Een uitgezette bron neemt de vorige versie mee, zodat elke backup compleet blijft |
+| Uitsluiten | Miniaturen en transcodes van Immich (`thumbs/`, `encoded-video/`), voorbeelden van Nextcloud (`appdata_*/preview/`) |
 | Planning | Starten bij aansluiten van de schijf; herinnering na X dagen |
 | Rotatie | Aantal versies bewaren |
 | Doel | Schijflabel, koppelpunt, na voltooien aangesloten laten of uitwerpen |
 | Minecraft | Wereld bevriezen tijdens het kopiëren (save-off / save-all flush / save-on) |
+| Nextcloud | Onderhoudsmodus tijdens het kopiëren (standaard uit) |
 | Prestaties | I/O-prioriteit: laag, normaal of hoog |
 | Meldingen | ntfy-server en -topic; melding bij schijf aangesloten, backup voltooid en backup mislukt |
 
@@ -72,6 +81,21 @@ gunzip -c $B/immich-database.sql.gz | sed "s/SELECT pg_catalog.set_config('searc
 docker compose up -d
 ```
 Laat daarna in Immich bij **Beheer → Taken** de thumbnails en video's voor "Ontbrekende" opnieuw aanmaken.
+
+**Nextcloud** (ook op een nieuwe server):
+```bash
+sudo mount LABEL=BACKUP /mnt/backupschijf
+B=/mnt/backupschijf/serverbackup/laatste
+cd /opt/nextcloud 2>/dev/null && sudo docker compose down
+sudo rsync -aH --delete --exclude /db/ $B/nextcloud/ /opt/nextcloud/
+sudo chown -R 33:33 /opt/nextcloud/app /opt/nextcloud/data   # 33 = www-data; nodig bij een NTFS-schijf
+sudo rm -rf /opt/nextcloud/db && sudo install -d -m 700 /opt/nextcloud/db
+cd /opt/nextcloud && sudo docker compose up -d db && sleep 15
+gunzip -c $B/nextcloud-database.sql.gz | sudo docker exec -i nextcloud_db psql --dbname=postgres --username=nextcloud
+sudo docker compose up -d
+sudo docker exec -u www-data nextcloud_app php occ maintenance:mode --off
+sudo docker exec -u www-data nextcloud_app php occ files:scan --all     # bestanden en database weer gelijk
+```
 
 ## Handig
 - Logboek: op de pagina onderaan, of `journalctl -u backupknop -f`

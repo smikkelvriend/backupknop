@@ -58,6 +58,10 @@ MC_SCREEN=mc
 MC_SERVICE=minecraft
 MC_PAUZEREN=1
 
+NC_MAP=/opt/nextcloud
+NC_APP_CONTAINER=nextcloud_app
+NC_DB_CONTAINER=nextcloud_db
+
 NTFY_TOPIC=$TOPIC
 NTFY_SERVER=https://ntfy.sh
 PAGINA_URL=http://$TSIP:8770

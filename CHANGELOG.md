@@ -1,5 +1,10 @@
 # Wijzigingen
 
+## 1.5
+- Nieuw: Nextcloud als bron (bestanden, configuratie en database-dump), aan/uit bij Bronnen
+- Nextcloud-voorbeelden overslaan (staat standaard aan); optioneel onderhoudsmodus tijdens het kopiëren
+- Nieuw script nextcloud-installeren.sh: Nextcloud met Docker in /opt/nextcloud, klaar voor de telefoonapp
+
 ## 1.4
 - Schijfkaart leest nu wat er echt op de schijf staat (ook na opnieuw formatteren)
 - Instellingen opnieuw ingedeeld: Bronnen, Uitsluiten, Planning, Rotatie, Doel, Minecraft, Prestaties, Meldingen

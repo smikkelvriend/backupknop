@@ -23,7 +23,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSIE = "1.4"
+VERSIE = "1.5"
 CONF_PATH = os.environ.get("BACKUPKNOP_CONF", "/etc/backupknop.conf")
 TEST = os.environ.get("BACKUPKNOP_TEST") == "1"  # testmodus: niet mounten, schijf = map
 PROGRAMMA = os.path.abspath(__file__)
@@ -41,6 +41,11 @@ DEFAULTS = {
     "MC_SCREEN": "mc",
     "MC_SERVICE": "minecraft",
     "MC_PAUZEREN": "1",
+    "NC_MAP": "/opt/nextcloud",
+    "NC_APP_CONTAINER": "nextcloud_app",
+    "NC_DB_CONTAINER": "nextcloud_db",
+    "NC_PREVIEWS_OVERSLAAN": "1",
+    "NC_ONDERHOUD": "0",
     "NTFY_TOPIC": "",
     "NTFY_SERVER": "https://ntfy.sh",
     "PAGINA_URL": "",
@@ -51,6 +56,7 @@ DEFAULTS = {
     "MELDING_FOUT": "1",
     "BRON_IMMICH": "1",
     "BRON_MC": "1",
+    "BRON_NEXTCLOUD": "1",
     "HERINNERING_DAGEN": "14",
     "TEMPO": "normaal",
     "GITHUB_REPO": "smikkelvriend/backupknop",
@@ -74,6 +80,9 @@ INSTELBAAR = {
     "MELDING_FOUT": ("bool", None),
     "BRON_IMMICH": ("bool", None),
     "BRON_MC": ("bool", None),
+    "BRON_NEXTCLOUD": ("bool", None),
+    "NC_PREVIEWS_OVERSLAAN": ("bool", None),
+    "NC_ONDERHOUD": ("bool", None),
 }
 
 
@@ -125,6 +134,8 @@ STAPPEN = [
     "Immich-database",
     "Minecraft-wereld",
     "Immich-foto's",
+    "Nextcloud-database",
+    "Nextcloud-bestanden",
     "Afronden",
 ]
 
@@ -426,10 +437,11 @@ def immich_excludes():
     return ["/thumbs/", "/encoded-video/"] if C["IMMICH_CACHE_OVERSLAAN"] == "1" else []
 
 
-def dump_database(doel, i_stap, verwacht_ruw):
+def dump_database(doel, i_stap, verwacht_ruw, container=None, gebruiker=None):
     global huidig_proces
-    _, gebruiker = immich_info()
-    cmd = ["docker", "exec", C["IMMICH_DB_CONTAINER"], "pg_dumpall", "--clean", "--if-exists",
+    if container is None:
+        container, gebruiker = C["IMMICH_DB_CONTAINER"], immich_info()[1]
+    cmd = ["docker", "exec", container, "pg_dumpall", "--clean", "--if-exists",
            f"--username={gebruiker}"]
     ruw = 0
     with gzip.open(doel, "wb", compresslevel=5) as uit:
@@ -458,6 +470,44 @@ def kopieer_immich_config(doel):
         for naam in os.listdir(C["IMMICH_MAP"]):
             if naam == ".env" or naam.endswith((".yml", ".yaml")):
                 shutil.copy2(os.path.join(C["IMMICH_MAP"], naam), doel)
+
+
+# ---------------------------------------------------------------- nextcloud
+
+def nc_info():
+    """(geïnstalleerd?, database-gebruiker) uit de map van nextcloud-installeren.sh."""
+    env = lees_kv(os.path.join(C["NC_MAP"], ".env"))
+    return os.path.isdir(os.path.join(C["NC_MAP"], "data")), env.get("POSTGRES_USER", "nextcloud")
+
+
+def nc_excludes():
+    # De database-map wordt nooit live gekopieerd (daarvoor is de dump); voorbeelden maakt Nextcloud zelf opnieuw.
+    uit = ["/db/"]
+    if C["NC_PREVIEWS_OVERSLAAN"] == "1":
+        uit.append("/data/appdata_*/preview/")
+    return uit
+
+
+def nc_onderhoud(aan):
+    """Onderhoudsmodus aan/uit. Een statusbestand zorgt dat hij ook na een crash weer uit gaat."""
+    try:
+        r = subprocess.run(["docker", "exec", "-u", "www-data", C["NC_APP_CONTAINER"], "php", "occ",
+                            "maintenance:mode", "--on" if aan else "--off"], capture_output=True, timeout=60)
+        gelukt = r.returncode == 0
+    except Exception:
+        gelukt = False
+    if aan and gelukt:
+        os.makedirs(C["STATUS_MAP"], exist_ok=True)
+        open(pad_state("nc-onderhoud"), "w").close()
+        log("Nextcloud: onderhoudsmodus aan")
+    elif not aan:
+        if gelukt:
+            log("Nextcloud: onderhoudsmodus uit")
+        try:
+            os.remove(pad_state("nc-onderhoud"))
+        except FileNotFoundError:
+            pass
+    return gelukt
 
 
 # ---------------------------------------------------------------- minecraft
@@ -709,6 +759,8 @@ In elke backup:
   immich-database.sql.gz   database-dump (albums, gezichten, accounts…)
   immich-config/           .env en docker-compose.yml
   minecraft/               de complete servermap
+  nextcloud/               Nextcloud: data/ (je bestanden), app/ (config), .env en docker-compose.yml
+  nextcloud-database.sql.gz  Nextcloud-database (gedeelde links, accounts, agenda…)
 
 Terugzetten: zie LEESMIJ.md op https://github.com/smikkelvriend/backupknop
 """
@@ -729,6 +781,7 @@ def backup():
     stop_vlag.clear()
     meter_klaar = threading.Event()
     mc_gepauzeerd = False
+    nc_onderhoud_aan = False
     naam = None
     log("Backup gestart")
     schijf_lock.acquire()  # wacht eventueel tot een lopende scan klaar is
@@ -764,8 +817,8 @@ def backup():
             os.makedirs(werk)
         upl, _ = immich_info()
         oud = vorige_delen()
-        verwacht = (oud.get("minecraft", {}).get("items", 0) + oud.get("immich", {}).get("items", 0))
-        teller = {"mc": 0}
+        verwacht = sum(oud.get(d, {}).get("items", 0) for d in ("minecraft", "immich", "nextcloud"))
+        teller = {"mc": 0, "im": 0}
 
         def regels(n, extra=0):
             totaal = extra + n
@@ -773,18 +826,23 @@ def backup():
             stap_detail(1, f"{fmt_aantal(totaal)} bestanden bekeken", pct)
 
         wil_mc, wil_im = C["BRON_MC"] == "1", C["BRON_IMMICH"] == "1"
-        if not (wil_mc or wil_im):
-            raise RuntimeError("Er zijn geen bronnen geselecteerd. Zet Immich en/of Minecraft aan bij Instellingen.")
+        nc_er, nc_gebruiker = nc_info()
+        wil_nc = C["BRON_NEXTCLOUD"] == "1" and nc_er
+        if not (wil_mc or wil_im or wil_nc):
+            raise RuntimeError("Er zijn geen bronnen geselecteerd. Zet Immich, Minecraft en/of Nextcloud aan bij Instellingen.")
         leeg = {"items": 0, "bestanden": 0, "nieuw_bestanden": 0, "bytes": 0, "nieuw_bytes": 0, "uit": True}
         mc = schat(C["MC_MAP"], os.path.join(werk, "minecraft"), link and os.path.join(link, "minecraft"),
                    ["/cache/"], lambda n: regels(n)) if wil_mc else dict(leeg)
         teller["mc"] = mc["items"]
         im = schat(upl, os.path.join(werk, "immich"), link and os.path.join(link, "immich"),
                    immich_excludes(), lambda n: regels(n, teller["mc"])) if wil_im else dict(leeg)
+        teller["im"] = im["items"]
+        nc = schat(C["NC_MAP"], os.path.join(werk, "nextcloud"), link and os.path.join(link, "nextcloud"),
+                   nc_excludes(), lambda n: regels(n, teller["mc"] + teller["im"])) if wil_nc else dict(leeg)
         with lock:
-            S["delen"] = {"minecraft": mc, "immich": im}
-            S["bytes_totaal"] = mc["nieuw_bytes"] + im["nieuw_bytes"]
-        nieuw = mc["nieuw_bytes"] + im["nieuw_bytes"]
+            S["delen"] = {"minecraft": mc, "immich": im, "nextcloud": nc}
+            S["bytes_totaal"] = mc["nieuw_bytes"] + im["nieuw_bytes"] + nc["nieuw_bytes"]
+        nieuw = mc["nieuw_bytes"] + im["nieuw_bytes"] + nc["nieuw_bytes"]
         zorg_voor_ruimte(mp, root, nieuw + 2e9)
         threading.Thread(target=schijfmeter, args=(mp, shutil.disk_usage(mp).used, meter_klaar),
                          daemon=True).start()
@@ -848,10 +906,46 @@ def backup():
         else:
             stap(4, "overgeslagen", detail="uitgeschakeld · vorige versie overgenomen" if neem_over("immich")
                  else "uitgeschakeld")
+
+        # 6. nextcloud-database (eerst de database, dan de bestanden: wat er tussendoor bijkomt
+        #    staat dan wel als bestand op de schijf en vindt 'occ files:scan' na het terugzetten terug)
+        if not wil_nc:
+            over = [neem_over(d) for d in ("nextcloud", "nextcloud-database.sql.gz")]
+            reden = "niet geïnstalleerd" if not nc_er else "uitgeschakeld"
+            stap(5, "overgeslagen", detail=reden)
+            stap(6, "overgeslagen", detail=reden + (" · vorige versie overgenomen" if over[0] else ""))
+        else:
+            stap(5, "bezig", 0)
+            if C["NC_ONDERHOUD"] == "1":
+                nc_onderhoud_aan = nc_onderhoud(True)
+                if not nc_onderhoud_aan:
+                    waarschuw("Kon Nextcloud niet in onderhoudsmodus zetten; bestanden zijn live gekopieerd.")
+            if C["NC_DB_CONTAINER"] and shutil.which("docker"):
+                ruw, gz = dump_database(os.path.join(werk, "nextcloud-database.sql.gz"), 5,
+                                        oud.get("nextcloud_db", {}).get("ruw", 0),
+                                        C["NC_DB_CONTAINER"], nc_gebruiker)
+                with lock:
+                    S["bytes_totaal"] += gz
+                    S["delen"]["nextcloud_db"] = {"ruw": ruw, "bytes": gz}
+                stap(5, "klaar", detail=f"{fmt_bytes(gz)} (ingepakt)")
+            else:
+                waarschuw("Nextcloud-database niet gedumpt (docker of container niet gevonden).")
+                stap(5, "overgeslagen", detail="docker niet gevonden")
+            if stop_vlag.is_set():
+                raise InterruptedError()
+
+            # 7. nextcloud-bestanden
+            stap(6, "bezig", 0)
+            kopieer(C["NC_MAP"], os.path.join(werk, "nextcloud"), link and os.path.join(link, "nextcloud"),
+                    nc_excludes(), 6, nc["nieuw_bytes"])
+            if nc_onderhoud_aan:
+                nc_onderhoud(False)
+                nc_onderhoud_aan = False
+            stap(6, "klaar", detail=f"{fmt_bytes(nc['nieuw_bytes'])} nieuw van {fmt_bytes(nc['bytes'])}")
         meter_klaar.set()
 
-        # 6. afronden
-        stap(5, "bezig", 0, "Gegevens opslaan…")
+        # 8. afronden
+        stap(7, "bezig", 0, "Gegevens opslaan…")
         duur = time.time() - begin
         with lock:
             delen = json.loads(json.dumps(S["delen"]))
@@ -872,14 +966,14 @@ def backup():
             pass
         with open(os.path.join(root, "LAATSTE.txt"), "w") as f:  # voor Windows, dat Linux-links niet volgt
             f.write(f"De nieuwste backup is de map: {naam}\r\n")
-        stap(5, "bezig", 20, "Oude backups opruimen…")
+        stap(7, "bezig", 20, "Oude backups opruimen…")
         snaps = snapshots(root)
         weg = snaps[:max(0, len(snaps) - max(1, int(C["BEWAAR_AANTAL"])))]
         for j, oud_snap in enumerate(weg):
-            stap_detail(5, f"Oude backup {oud_snap} verwijderen…", 20 + 60 * j / len(weg))
+            stap_detail(7, f"Oude backup {oud_snap} verwijderen…", 20 + 60 * j / len(weg))
             shutil.rmtree(os.path.join(root, oud_snap), ignore_errors=True)
             log(f"Oude backup {oud_snap} verwijderd")
-        stap(5, "bezig", 85, "Schijf bijwerken…")
+        stap(7, "bezig", 85, "Schijf bijwerken…")
         schijf = shutil.disk_usage(mp)
         info.update(snapshots=snapshots(root), schijf_vrij=schijf.free, schijf_totaal=schijf.total,
                     bestandssysteem=SCHIJF_FS["type"])
@@ -887,11 +981,12 @@ def backup():
         ontkoppel()
         voeg_toe_aan_geschiedenis(info)
         if C["UITZETTEN_NA_AFLOOP"] == "1":
-            stap(5, "bezig", 95, "Schijf uitzetten…")
+            stap(7, "bezig", 95, "Schijf uitzetten…")
             zet_schijf_uit()
-        stap(5, "klaar", detail="")
+        stap(7, "klaar", detail="")
         tekst = (f"Duurde {fmt_duur(duur)}, {fmt_bytes(nieuw_bytes)} nieuw "
-                 f"({im['nieuw_bestanden']} nieuwe foto-bestanden).")
+                 f"({im['nieuw_bestanden']} nieuwe foto-bestanden"
+                 + (f", {nc['nieuw_bestanden']} nieuwe Nextcloud-bestanden" if wil_nc else "") + ").")
         zet(fase="klaar", eind=time.time(), procent=100.0, eta_sec=0,
             melding="Backup klaar. " + ("De schijf is uitgezet; je kunt hem eruit halen."
                                         if C["UITZETTEN_NA_AFLOOP"] == "1" else
@@ -919,6 +1014,8 @@ def backup():
             fase_meter["index"] = None
         if mc_gepauzeerd:
             mc_save_on()
+        if nc_onderhoud_aan:
+            nc_onderhoud(False)
         with lock:
             for s in S["stappen"]:
                 if s["status"] == "bezig":
@@ -1121,7 +1218,8 @@ def vaste_info():
         upl = immich_info()[0]
     except Exception:
         upl = C["IMMICH_MAP"]
-    return {"immich_pad": upl, "mc_pad": C["MC_MAP"], "label": C["SCHIJF_LABEL"],
+    return {"immich_pad": upl, "mc_pad": C["MC_MAP"],
+            "nc_pad": C["NC_MAP"] if nc_info()[0] else "niet geïnstalleerd (zie nextcloud-installeren.sh)", "label": C["SCHIJF_LABEL"],
             "koppelpunt": C["KOPPELPUNT"], "versie": VERSIE, "repo": C["GITHUB_REPO"]}
 
 
@@ -1423,12 +1521,14 @@ details summary{cursor:pointer;list-style:none}
   <div class="groep">
    <label class="rij vink"><input class="vakje" type="checkbox" data-k="BRON_IMMICH"><span class="lbl">Immich (foto's, video's, database)<small id="infoImmich"></small></span></label>
    <label class="rij vink"><input class="vakje" type="checkbox" data-k="BRON_MC"><span class="lbl">Minecraft-server<small id="infoMc"></small></span></label>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="BRON_NEXTCLOUD"><span class="lbl">Nextcloud (bestanden, database)<small id="infoNc"></small></span></label>
   </div>
   <div class="groep-kop">Uitsluiten</div>
   <div class="groep">
    <label class="rij vink"><input class="vakje" type="checkbox" data-k="IMMICH_CACHE_OVERSLAAN"><span class="lbl">Miniaturen en transcodes<small>thumbs/  encoded-video/</small></span></label>
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="NC_PREVIEWS_OVERSLAAN"><span class="lbl">Nextcloud-voorbeelden<small>appdata_*/preview/</small></span></label>
   </div>
-  <div class="groep-voet">Immich maakt deze zelf opnieuw aan na het terugzetten.</div>
+  <div class="groep-voet">Immich en Nextcloud maken deze zelf opnieuw aan na het terugzetten.</div>
 
   <div class="groep-kop">Planning</div>
   <div class="groep">
@@ -1454,6 +1554,12 @@ details summary{cursor:pointer;list-style:none}
   <div class="groep">
    <label class="rij vink"><input class="vakje" type="checkbox" data-k="MC_PAUZEREN"><span class="lbl">Wereld bevriezen tijdens kopiëren<small>save-off · save-all flush · save-on</small></span></label>
   </div>
+
+  <div class="groep-kop">Nextcloud</div>
+  <div class="groep">
+   <label class="rij vink"><input class="vakje" type="checkbox" data-k="NC_ONDERHOUD"><span class="lbl">Onderhoudsmodus tijdens kopiëren<small>occ maintenance:mode</small></span></label>
+  </div>
+  <div class="groep-voet">Uit: Nextcloud blijft bruikbaar op je telefoon. Aan: een perfect kloppende kopie, maar Nextcloud is even niet bereikbaar.</div>
 
   <div class="groep-kop">Prestaties</div>
   <div class="groep">
@@ -1537,12 +1643,14 @@ function render(s){
 
   // laatste backup
   toon('kaartLaatste',!!l&&!bezig);
-  if(l){const d=l.delen||{},mc=d.minecraft||{},im=d.immich||{},db=d.database||{};
+  if(l){const d=l.delen||{},mc=d.minecraft||{},im=d.immich||{},db=d.database||{},nc=d.nextcloud||{},ndb=d.nextcloud_db||{};
     $('laatsteDatum').textContent=dagNaam(l.tijd)+' '+klok(l.tijd);
     $('laatsteTabel').innerHTML='<tr><td></td><td>nieuw</td><td>totaal</td></tr>'+
       '<tr><td><b>Foto\'s & video\'s</b><br><span style="color:var(--dim);font-size:13px">'+num(im.bestanden)+' bestanden</span></td><td>'+num(im.nieuw_bestanden)+'<br>'+gb(im.nieuw_bytes)+'</td><td>'+gb(im.bytes)+'</td></tr>'+
       '<tr><td><b>Immich-database</b></td><td></td><td>'+(db.bytes?gb(db.bytes):'–')+'</td></tr>'+
-      '<tr><td><b>Minecraft</b><br><span style="color:var(--dim);font-size:13px">'+num(mc.bestanden)+' bestanden</span></td><td>'+num(mc.nieuw_bestanden)+'<br>'+gb(mc.nieuw_bytes)+'</td><td>'+gb(mc.bytes)+'</td></tr>';
+      '<tr><td><b>Minecraft</b><br><span style="color:var(--dim);font-size:13px">'+num(mc.bestanden)+' bestanden</span></td><td>'+num(mc.nieuw_bestanden)+'<br>'+gb(mc.nieuw_bytes)+'</td><td>'+gb(mc.bytes)+'</td></tr>'+
+      (nc.bytes||ndb.bytes?'<tr><td><b>Nextcloud</b><br><span style="color:var(--dim);font-size:13px">'+num(nc.bestanden)+' bestanden</span></td><td>'+num(nc.nieuw_bestanden)+'<br>'+gb(nc.nieuw_bytes)+'</td><td>'+gb(nc.bytes)+'</td></tr>'+
+      '<tr><td><b>Nextcloud-database</b></td><td></td><td>'+(ndb.bytes?gb(ndb.bytes):'–')+'</td></tr>':'');
     $('lDuur').textContent=duur(l.duur_sec);
     $('lSnel').textContent=l.duur_sec?gb(l.nieuw_bytes/l.duur_sec)+'/s':'–';
   }
@@ -1583,7 +1691,7 @@ function openInst(){
   velden().forEach(e=>{const v=inst[e.dataset.k];if(v===undefined)return;if(e.type==='checkbox')e.checked=v==='1';else e.value=v});
   document.querySelectorAll('#laag input[name=TEMPO]').forEach(e=>e.checked=e.value===inst.TEMPO);
   const i=inst._info||{};
-  $('infoImmich').textContent=i.immich_pad||'';$('infoMc').textContent=i.mc_pad||'';
+  $('infoImmich').textContent=i.immich_pad||'';$('infoMc').textContent=i.mc_pad||'';$('infoNc').textContent=i.nc_pad||'';
   $('infoLabel').textContent=i.label||'';$('infoKoppel').textContent=i.koppelpunt||'';
   $('infoVersie').textContent=i.versie||'';$('infoRepo').textContent=i.repo||'';$('versieInfo').textContent='';
   toon('laag',true);document.body.style.overflow='hidden'}
@@ -1609,6 +1717,9 @@ def opruimen_bij_start():
     if os.path.exists(pad_state("mc-save-off")):
         log("Vorige keer gestopt tijdens Minecraft-kopie; save-on sturen")
         mc_save_on()
+    if os.path.exists(pad_state("nc-onderhoud")):
+        log("Vorige keer gestopt tijdens Nextcloud-kopie; onderhoudsmodus uitzetten")
+        nc_onderhoud(False)
     # Schijf nog gekoppeld van een onderbroken backup? Netjes loskoppelen.
     if not TEST and os.path.ismount(C["KOPPELPUNT"]):
         log("Schijf was nog gekoppeld van een onderbroken backup; ontkoppelen")
